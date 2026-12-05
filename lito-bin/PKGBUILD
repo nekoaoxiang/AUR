@@ -1,0 +1,24 @@
+# Maintainer: nekoaoxiang <aoxiang1221@gmail.com>
+# Reference: AUR lito-bin (Rafael Dominiquini)
+
+pkgname=lito-bin
+pkgver=0.8.14
+pkgrel=1
+pkgdesc='Module-first C++ build tool with manifest (prebuilt binary)'
+arch=('x86_64')
+url='https://github.com/litocpp/lito'
+license=('MIT' 'Apache-2.0')
+depends=('glibc' 'libgcc' 'zstd' 'gcc' 'lua')
+provides=("lito=${pkgver}")
+conflicts=('lito')
+options=('!strip' '!debug')
+source=("lito-v${pkgver}-linux-x86_64.tar.gz::https://github.com/litocpp/lito/releases/download/v${pkgver}/lito-v${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('13d8a2f9aa7786064305d643c40af8718e8fc45bbbc811de81fe2b249ef8099a')
+
+package() {
+  cd "${srcdir}/lito-v${pkgver}-linux-x86_64"
+
+  install -Dm755 bin/lito -t "${pkgdir}/usr/bin"
+  install -Dm644 share/lito/*.schema* -t "${pkgdir}/usr/share/lito"
+  install -Dm644 share/licenses/lito/LICENSE* -t "${pkgdir}/usr/share/licenses/${pkgname}"
+}

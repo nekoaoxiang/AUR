@@ -1,0 +1,75 @@
+# Maintainer: nekoaoxiang <aoxiang1221@gmail.com>
+# Upstream PKGBUILD reference: CachyOS/cachyos-aur-derived (AlphaLynx)
+# Chinese Localization: https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization
+
+pkgname=antigravity-cn
+pkgver=2.38.0
+_upstream_ver=2.38.0
+_build=4725664708952064
+pkgrel=1
+pkgdesc='Google Antigravity 2.0 multi-agent orchestration platform (with Chinese localization)'
+arch=('x86_64')
+url='https://antigravity.google/product/antigravity-2'
+license=('LicenseRef-Google-Antigravity' 'MIT')
+depends=(
+  'alsa-lib'
+  'at-spi2-core'
+  'cairo'
+  'dbus'
+  'expat'
+  'glib2'
+  'glibc'
+  'gtk3'
+  'libcups'
+  'libgcc'
+  'libx11'
+  'libxcb'
+  'libxcomposite'
+  'libxdamage'
+  'libxext'
+  'libxfixes'
+  'libxkbcommon'
+  'libxrandr'
+  'mesa'
+  'nspr'
+  'nss'
+  'pango'
+  'systemd-libs'
+)
+provides=("antigravity=${_upstream_ver}")
+conflicts=('antigravity')
+options=('!strip' '!debug')
+noextract=("antigravity-l10n-${pkgver}-app.asar")
+source=(
+  'antigravity.desktop'
+  'antigravity.png'
+  "Antigravity-${_upstream_ver}-x86_64.tar.gz::https://storage.googleapis.com/antigravity-public/antigravity-hub/${_upstream_ver}-${_build}/linux-x64/Antigravity.tar.gz"
+  "antigravity-l10n-${pkgver}-app.asar::https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization/releases/download/v${pkgver}/app.asar"
+)
+b2sums=(
+  'ee293892bf77356bd61729e0f91f750869967908d04b1c4b6af6ca252727dbeb00d08e43875a93d0bef07db15f06c4c7987afa225dabd905be1ab7bbfb4001ac'
+  '772849ebf4574dccc7d2fc30751baed10b4a5d4091c524f3d69938192387693501c0c54ea5b43fa2ed382f70ecdff369a4c65ce3d0f778c68712fa0c2b5e84b8'
+  'b51410e43e4c6febad25039db76d65e26202097b18823a7eeda6f78b2d72ce7c8a42a2323b630e38146d116e66b8a89180bf2919d7ce6251724f68c28819b556'
+  '426ef71f0de520ed3cfa962e6d6137e10dd329f273f04b1607f0f91a6e69bc9b93a46da53f2185fddad701960749701ec0ca71c1e3e4574d985ff62faf919cac'
+)
+
+package() {
+  install -d "$pkgdir/opt"
+  cp -a Antigravity-*/ "$pkgdir/opt/Antigravity"
+
+  # 替换为预制深度汉化版 app.asar（与官方 app.asar.unpacked 规格一致）
+  install -Dm644 "$srcdir/antigravity-l10n-${pkgver}-app.asar" \
+    "$pkgdir/opt/Antigravity/resources/app.asar"
+
+  install -d "$pkgdir/usr/bin"
+  ln -s /opt/Antigravity/antigravity "$pkgdir/usr/bin/antigravity"
+
+  install -d "$pkgdir/usr/share/licenses/$pkgname"
+  ln -s /opt/Antigravity/LICENSE.electron.txt -t "$pkgdir/usr/share/licenses/$pkgname"
+  ln -s /opt/Antigravity/LICENSES.chromium.html -t "$pkgdir/usr/share/licenses/$pkgname"
+
+  install -Dm644 "$srcdir/antigravity.desktop" \
+    "$pkgdir/usr/share/applications/antigravity.desktop"
+  install -Dm644 "$srcdir/antigravity.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/antigravity.png"
+}

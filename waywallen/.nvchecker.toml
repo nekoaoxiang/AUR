@@ -1,0 +1,5 @@
+[waywallen]
+source = "github"
+github = "waywallen/waywallen"
+use_latest_release = true
+prefix = "v"

@@ -1,0 +1,19 @@
+name: Build Packages
+
+on:
+  push:
+    branches:
+      - packages
+    paths-ignore:
+      - '.gitignore'
+      - 'README.md'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    uses: nekoaoxiang/AUR/.github/workflows/build-and-publish.yml@main
+    with:
+      packages_ref: ${{ github.sha }}
+    secrets: inherit
