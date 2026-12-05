@@ -1,0 +1,72 @@
+name: Auto Update Packages
+
+on:
+  schedule:
+    # 每 6 小时检查一次上游新版本（UTC 00:15, 06:15, 12:15, 18:15）
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: arch-repo-auto-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Check & Bump PKGBUILDs
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    outputs:
+      pushed: ${{ steps.commit.outputs.pushed }}
+      updated_packages: ${{ steps.nvcheck.outputs.updated_packages }}
+      commit_sha: ${{ steps.commit.outputs.commit_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run nvchecker & update PKGBUILDs
+        id: nvcheck
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/auto-update.sh
+
+      - name: Commit and push updated PKGBUILDs
+        id: commit
+        if: steps.nvcheck.outputs.has_updates == 'true'
+        env:
+          COMMIT_MSG: ${{ steps.nvcheck.outputs.commit_message }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add pkgs/
+          if git diff --cached --quiet; then
+            echo "没有实际文件变更，跳过提交。"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "$COMMIT_MSG"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          SHA="$(git rev-parse HEAD)"
+          echo "已提交并推送更新: $SHA"
+          {
+            echo "pushed=true"
+            echo "commit_sha=${SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-and-publish:
+    name: Build & Publish Updated Packages
+    needs: update
+    if: needs.update.outputs.pushed == 'true'
+    uses: ./.github/workflows/build-and-publish.yml
+    with:
+      packages: ${{ needs.update.outputs.updated_packages }}
+      ref: ${{ needs.update.outputs.commit_sha }}
+    secrets: inherit

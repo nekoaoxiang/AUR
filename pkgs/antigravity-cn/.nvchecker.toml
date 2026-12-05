@@ -1,0 +1,7 @@
+# 跟踪汉化项目的最新 Release（而不是直接跟踪官方版本），
+# 确保每次自动更新时，官方客户端与对应版本汉化 app.asar 均已就绪。
+[antigravity-cn]
+source = "github"
+github = "antigravity-cn-community/Antigravity-Chinese-Localization"
+use_latest_release = true
+prefix = "v"

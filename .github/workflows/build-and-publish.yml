@@ -1,0 +1,131 @@
+name: Build and Publish Repo
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'pkgs/**'
+      - 'repo.conf'
+      - 'scripts/**'
+      - '.github/workflows/build-and-publish.yml'
+
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: '仅构建指定包目录（逗号分隔，如 antigravity-cn；留空则自动增量检测）'
+        required: false
+        type: string
+        default: ''
+      force_rebuild_all:
+        description: '忽略线上版本对比，强制全量重编 pkgs/ 下所有包'
+        required: false
+        type: boolean
+        default: false
+
+  workflow_call:
+    inputs:
+      packages:
+        description: '指定要构建的包目录（逗号分隔；留空则增量检测）'
+        required: false
+        type: string
+        default: ''
+      force_rebuild_all:
+        description: '是否强制全量重建'
+        required: false
+        type: boolean
+        default: false
+      ref:
+        description: '要检出的分支或 Commit SHA'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: arch-repo-publish
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Detect Incremental Updates
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.detect.outputs.packages }}
+      has_packages: ${{ steps.detect.outputs.has_packages }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Detect packages to build
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_PACKAGES: ${{ inputs.packages }}
+          FORCE_REBUILD_ALL: ${{ inputs.force_rebuild_all }}
+        run: bash scripts/detect-updates.sh
+
+  build:
+    name: Build (${{ matrix.package }})
+    needs: detect
+    if: needs.detect.outputs.has_packages == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJson(needs.detect.outputs.packages) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Build package
+        run: bash scripts/build-pkg.sh "${{ matrix.package }}" out
+
+      - name: Upload built package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.package }}
+          path: out/*.pkg.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish to GitHub Release
+    needs: [detect, build]
+    # 即使矩阵中有个别包构建失败，也发布其余成功构建的包（但整体 workflow 仍会如实标红）
+    if: ${{ !cancelled() && needs.detect.outputs.has_packages == 'true' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Download built package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Update repo database and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if find artifacts -type f -name '*.pkg.tar.zst' | grep -q .; then
+            bash scripts/publish-repo.sh artifacts
+          else
+            echo "本次没有成功编译的包，跳过发布。"
+            exit 0
+          fi

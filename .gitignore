@@ -1,0 +1,16 @@
+# Arch Linux build artifacts
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+*.pkg.tar.xz
+*.tar.gz
+*.tar.zst
+*.asar
+src/
+pkg/
+out/
+.work/
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~
