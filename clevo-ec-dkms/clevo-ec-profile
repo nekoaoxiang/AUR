@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+#
+# clevo-ec-profile - CLI tool for Clevo EC performance profiles & battery thresholds.
+#
+# Usage:
+#   clevo-ec-profile list                   List profiles & power caps
+#   clevo-ec-profile status                 Show current profile, power state, battery, OGNS
+#   sudo clevo-ec-profile set <gear>        Switch EC profile (or bare: clevo-ec-profile office)
+#   sudo clevo-ec-profile reapply           Re-invoke DD25() for current gear (bypass PFLG)
+#   sudo clevo-ec-profile battery [S [R]]   Show/set battery charge stop/start thresholds (%)
+#   sudo clevo-ec-profile apply             Apply /etc/default/clevo-ec-profile (systemd unit)
+#   sudo clevo-ec-profile check             Quickly verify all 4 profiles switch cleanly
+#   sudo clevo-ec-profile loadtest          Benchmark CPU frequency across quiet/office/perf
+#
+set -u
+
+CONF=/etc/default/clevo-ec-profile
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+: "${CLEVO_EC_PROFILE:=office}"
+: "${CLEVO_EC_PROFILE_WAIT:=20}"
+: "${CLEVO_EC_PROFILE_SET_PPD:=0}"
+: "${CLEVO_EC_BATTERY_STOP:=}"
+: "${CLEVO_EC_BATTERY_START:=}"
+
+find_hwm() {
+	local d
+	for d in /sys/class/hwmon/hwmon*; do
+		[ -r "$d/name" ] || continue
+		if [ "$(cat "$d/name" 2>/dev/null)" = "clevo_ec" ]; then
+			echo "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+H="$(find_hwm || true)"
+
+need_root() {
+	if [ "$(id -u)" -ne 0 ]; then
+		echo "Root privileges required: sudo $0 $*" >&2
+		exit 1
+	fi
+}
+
+need_hwm() {
+	if [ -z "$H" ]; then
+		echo "clevo_ec hwmon device not found (is clevo_ec module loaded?)" >&2
+		exit 1
+	fi
+}
+
+canon() {
+	case "${1:-}" in
+		quiet|low-power|power-saver|powersave|silent|eco|0) echo quiet ;;
+		office|balanced|normal|standard|1)                  echo office ;;
+		perf|performance|high|max|turbo|gaming|2)           echo perf ;;
+		extreme|max-fan|gear3|mode3|vendor4|3)              echo extreme ;;
+		*)                                                  echo "" ;;
+	esac
+}
+
+wait_hwm() {
+	local i n
+	n=$(( CLEVO_EC_PROFILE_WAIT * 2 ))
+	for ((i = 0; i < n; i++)); do
+		H="$(find_hwm || true)"
+		[ -n "$H" ] && return 0
+		sleep 0.5
+	done
+	return 1
+}
+
+freq_summary() {
+	python3 - "$H" <<'PY'
+import glob, os, sys
+
+h = sys.argv[1]
+freqs = []
+for p in sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")):
+    try:
+        with open(p) as f:
+            freqs.append(int(f.read().strip()) // 1000)
+    except (OSError, ValueError):
+        pass
+
+def read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+
+tctl = 0
+for p in glob.glob("/sys/class/hwmon/*/name"):
+    try:
+        with open(p) as f:
+            if f.read().strip() == "k10temp":
+                tctl = read_int(os.path.join(os.path.dirname(p), "temp1_input")) // 1000
+                break
+    except OSError:
+        pass
+
+pl1 = read_int(os.path.join(h, "power1_cap")) // 1000
+pl2 = read_int(os.path.join(h, "power2_cap")) // 1000
+max_f = max(freqs) if freqs else 0
+min_f = min(freqs) if freqs else 0
+sync = "all-core-sync" if (freqs and max_f - min_f < 60) else "async"
+print(f"max={max_f:4d} MHz  Tctl={tctl:2d}C  PL1T={pl1:6d} PL2T={pl2:6d} mW  ({sync})")
+PY
+}
+
+cur_mode() {
+	head -n 1 "$H/profile" 2>/dev/null | tr -d '\r\n'
+}
+
+read_ec_power_field() {
+	local key="$1" k v
+	[ -r "$H/ec_power" ] || return 1
+	while IFS='=' read -r k v; do
+		if [ "$k" = "$key" ]; then
+			echo "$v"
+			return 0
+		fi
+	done < "$H/ec_power"
+	return 1
+}
+
+do_set() {
+	local m="$1"
+	echo "$m" > "$H/profile" 2>/dev/null || return 1
+	sleep 1
+	[ "$(cur_mode)" = "$m" ]
+}
+
+apply_ppd() {
+	local m="$1"
+	if [ "${CLEVO_EC_PROFILE_SET_PPD:-0}" = 1 ] && command -v powerprofilesctl >/dev/null 2>&1; then
+		case "$m" in
+			quiet)        powerprofilesctl set power-saver ;;
+			office)       powerprofilesctl set balanced ;;
+			perf|extreme) powerprofilesctl set performance ;;
+		esac
+		echo "powerprofilesctl -> $(powerprofilesctl get 2>/dev/null || echo '?')"
+	fi
+}
+
+bat_dir() {
+	local d
+	for d in /sys/class/power_supply/BAT*; do
+		if [ -e "$d/charge_control_end_threshold" ]; then
+			echo "$d"
+			return 0
+		fi
+	done
+	if [ -n "$H" ] && [ -e "$H/charge_control_end_threshold" ]; then
+		echo "$H"
+		return 0
+	fi
+	return 1
+}
+
+bat_set() {
+	local bd stop="$1" start="${2:-}"
+	bd="$(bat_dir)" || {
+		echo "charge_control_* attributes not found (clevo_ec loaded?)" >&2
+		return 1
+	}
+	echo "$stop" > "$bd/charge_control_end_threshold" || return 1
+	if [ -n "$start" ]; then
+		echo "$start" > "$bd/charge_control_start_threshold" || return 1
+	fi
+}
+
+log_dir() {
+	if mkdir -p /var/log/clevo-ec-profile 2>/dev/null; then
+		echo /var/log/clevo-ec-profile
+	else
+		echo /tmp
+	fi
+}
+
+# Allow bare profile shorthand: `clevo-ec-profile perf` -> `clevo-ec-profile set perf`
+if [ -n "$(canon "${1:-}")" ]; then
+	set -- set "$1"
+fi
+
+case "${1:-status}" in
+list)
+	cat <<'EOF'
+EC Profiles (name / CCMO / OGNS STAPM/Fast/Long):
+  quiet    0  Quiet        25 /  38 /  25 W  (BIOS boot default; clamps 7845HX under load)
+  office   1  Office       45 /  96 /  80 W  (recommended daily profile)
+  perf     2  Performance 105 / 120 / 110 W  (AC gaming / heavy compile)
+  extreme  3  Extreme      45 /  56 /  45 W  (NOTE: lower power cap than office!)
+
+Aliases:
+  quiet:   low-power, power-saver, powersave, silent, eco, 0
+  office:  balanced, normal, standard, 1
+  perf:    performance, high, max, turbo, gaming, 2
+  extreme: max-fan, gear3, mode3, vendor4, 3
+EOF
+	;;
+
+status)
+	need_hwm
+	echo "=== Profile ==="
+	cat "$H/profile"
+	echo
+	echo "=== CPU Frequency / Power ==="
+	freq_summary
+	echo
+	echo "=== EC Power State ==="
+	if [ -r "$H/ec_power" ]; then
+		cat "$H/ec_power"
+	else
+		echo "n/a"
+	fi
+	echo
+	echo "=== Services ==="
+	printf '  %-28s %s / %s\n' "clevo-ec-profile" \
+		"$(systemctl is-enabled clevo-ec-profile 2>/dev/null || echo n/a)" \
+		"$(systemctl is-active clevo-ec-profile 2>/dev/null || echo n/a)"
+	printf '  %-28s %s\n' "clevo-ec-profile-resume" \
+		"$(systemctl is-enabled clevo-ec-profile-resume 2>/dev/null || echo n/a)"
+	printf '  %-28s %s\n' "clevo-ec-curve" \
+		"$(systemctl is-active clevo-ec-curve 2>/dev/null || echo n/a)"
+	printf '  %-28s %s\n' "clevo-ec-guard" \
+		"$(systemctl is-active clevo-ec-guard 2>/dev/null || echo n/a)"
+	if command -v powerprofilesctl >/dev/null 2>&1; then
+		printf '  %-28s %s\n' "powerprofilesctl" "$(powerprofilesctl get 2>/dev/null || echo '?')"
+	fi
+	echo
+	echo "=== Battery Charge Thresholds ==="
+	if BD="$(bat_dir)"; then
+		echo "  stop=$(cat "$BD/charge_control_end_threshold" 2>/dev/null)%  start=$(cat "$BD/charge_control_start_threshold" 2>/dev/null)%  ($BD)"
+	else
+		echo "  n/a"
+	fi
+	echo
+	echo "=== OGNS Table ==="
+	cat "$H/ogns"
+	;;
+
+set)
+	need_root "$@"
+	need_hwm
+	M="$(canon "${2:-}")"
+	if [ -z "$M" ]; then
+		echo "Usage: $0 set <quiet|office|perf|extreme|alias|0..3>" >&2
+		exit 1
+	fi
+	echo "Before: $(cur_mode)  $(freq_summary)"
+	if ! do_set "$M"; then
+		echo "Failed to switch profile to $M (readback: $(cur_mode)); check dmesg." >&2
+		exit 2
+	fi
+	echo "After:  $(cur_mode)  $(freq_summary)"
+	apply_ppd "$M"
+	;;
+
+reapply)
+	need_root "$@"
+	need_hwm
+	if [ ! -e "$H/power_reapply" ]; then
+		echo "$H/power_reapply not found" >&2
+		exit 1
+	fi
+	echo "=== Before ==="
+	cat "$H/ec_power" 2>/dev/null || true
+	echo 1 > "$H/power_reapply" || { echo "Failed writing power_reapply" >&2; exit 1; }
+	sleep 1
+	echo "=== After ==="
+	cat "$H/ec_power" 2>/dev/null || true
+	if [ "$(read_ec_power_field pdfg || true)" = "1" ]; then
+		echo "Warning: PDFG=1 (EC prioritizing dGPU power; DD25 applies 15W cap)." >&2
+	fi
+	freq_summary
+	;;
+
+battery)
+	BD="$(bat_dir)" || { echo "charge_control_* not found" >&2; exit 1; }
+	ES="$BD/charge_control_end_threshold"
+	SS="$BD/charge_control_start_threshold"
+	if [ -z "${2:-}" ]; then
+		STOP="$(cat "$ES" 2>/dev/null || echo '?')"
+		START="$(cat "$SS" 2>/dev/null || echo '?')"
+		echo "stop=${STOP}%  start=${START}%  path=${BD}"
+		echo "Usage: sudo $0 battery <stop 50..100> [start 0..99]"
+		exit 0
+	fi
+	need_root "$@"
+	NEW_STOP="${2}"
+	NEW_START="${3:-}"
+	case "$NEW_STOP" in ''|*[!0-9]*) echo "Invalid stop threshold" >&2; exit 1 ;; esac
+	if [ "$NEW_STOP" -lt 50 ] || [ "$NEW_STOP" -gt 100 ]; then
+		echo "Stop threshold must be 50..100 (100 = unlimited)" >&2
+		exit 1
+	fi
+	if [ -n "$NEW_START" ]; then
+		case "$NEW_START" in *[!0-9]*) echo "Invalid start threshold" >&2; exit 1 ;; esac
+		if [ "$NEW_START" -ge "$NEW_STOP" ]; then
+			echo "Start threshold ($NEW_START) must be < stop ($NEW_STOP)" >&2
+			exit 1
+		fi
+	fi
+	bat_set "$NEW_STOP" "$NEW_START" || { echo "Write failed; check dmesg." >&2; exit 2; }
+	sleep 0.5
+	echo "Updated: stop=$(cat "$ES" 2>/dev/null)%  start=$(cat "$SS" 2>/dev/null)%"
+	;;
+
+apply)
+	need_root "$@"
+	if [ -z "$H" ]; then
+		wait_hwm || { echo "Timed out waiting for clevo_ec hwmon" >&2; exit 1; }
+	fi
+	M="$(canon "$CLEVO_EC_PROFILE")"
+	[ -n "$M" ] || { echo "Invalid CLEVO_EC_PROFILE='$CLEVO_EC_PROFILE' in $CONF" >&2; exit 1; }
+	if do_set "$M"; then
+		echo "clevo-ec-profile: switched to $M ($(freq_summary))"
+	else
+		echo "clevo-ec-profile: failed to switch to $M (readback $(cur_mode))" >&2
+		exit 2
+	fi
+	apply_ppd "$M"
+	if [ -n "$CLEVO_EC_BATTERY_STOP" ]; then
+		if bat_set "$CLEVO_EC_BATTERY_STOP" "$CLEVO_EC_BATTERY_START"; then
+			BD="$(bat_dir || true)"
+			echo "clevo-ec-profile: battery stop=$(cat "$BD/charge_control_end_threshold" 2>/dev/null)% start=$(cat "$BD/charge_control_start_threshold" 2>/dev/null)%"
+		else
+			echo "clevo-ec-profile: warning: failed to set battery threshold" >&2
+		fi
+	fi
+	;;
+
+check)
+	need_root "$@"
+	need_hwm
+	ORIG="$(cur_mode)"
+	restore_check() {
+		[ -n "$ORIG" ] && [ "$ORIG" != "unknown" ] && echo "$ORIG" > "$H/profile" 2>/dev/null || true
+	}
+	trap restore_check EXIT
+	printf '  %-9s %-9s %-22s %s\n' "request" "readback" "PL1T/PL2T (mW)" "status"
+	bad=0
+	for m in quiet office perf extreme; do
+		echo "$m" > "$H/profile" 2>/dev/null || true
+		sleep 1
+		now="$(cur_mode)"
+		pl1=$(( $(cat "$H/power1_cap") / 1000 ))
+		pl2=$(( $(cat "$H/power2_cap") / 1000 ))
+		if [ "$now" = "$m" ]; then
+			res="OK"
+		else
+			res="FAIL"
+			bad=$((bad + 1))
+		fi
+		printf '  %-9s %-9s %-22s %s\n' "$m" "$now" "${pl1}/${pl2}" "$res"
+	done
+	exit "$bad"
+	;;
+
+loadtest)
+	need_root "$@"
+	need_hwm
+	LOG="$(log_dir)/profileload_$(date +%m%d_%H%M%S).txt"
+	ORIG="$(cur_mode)"
+	PIDS=()
+	cleanup_load() {
+		local p
+		for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+		[ -n "$ORIG" ] && [ "$ORIG" != "unknown" ] && echo "$ORIG" > "$H/profile" 2>/dev/null || true
+	}
+	trap cleanup_load EXIT
+	NCPU="$(nproc)"
+	{
+		echo "=== Profile loadtest ($(date '+%F %T'), nproc=$NCPU, orig=$ORIG) ==="
+		for m in quiet office perf; do
+			echo "$m" > "$H/profile" 2>/dev/null || { echo "  $m: write failed"; continue; }
+			sleep 2
+			idle="$(freq_summary)"
+			PIDS=()
+			for ((i = 0; i < NCPU; i++)); do
+				timeout 14 sh -c 'while :; do :; done' &
+				PIDS+=($!)
+			done
+			sleep 10
+			full="$(freq_summary)"
+			wait || true
+			PIDS=()
+			printf '  %-7s | idle: %-52s | load: %s\n' "$m" "$idle" "$full"
+			sleep 1
+		done
+	} | tee "$LOG"
+	echo "Log saved: $LOG"
+	;;
+
+*)
+	sed -n '4,14p' "$0"
+	exit 1
+	;;
+esac

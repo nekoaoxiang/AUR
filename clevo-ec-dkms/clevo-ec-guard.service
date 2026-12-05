@@ -1,0 +1,19 @@
+[Unit]
+Description=Clevo EC power-limit guard (re-apply gear on PDFG clear or SMU stall)
+Documentation=file:/usr/bin/clevo-ec-guard
+After=multi-user.target clevo-ec-profile.service
+Wants=clevo-ec-profile.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/clevo-ec-guard.conf
+ExecStart=/usr/bin/clevo-ec-guard
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=1
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

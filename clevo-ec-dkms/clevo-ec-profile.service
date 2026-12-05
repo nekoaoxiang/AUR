@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply Clevo EC performance profile and battery thresholds at boot
+Documentation=file:/usr/bin/clevo-ec-profile
+After=systemd-modules-load.service
+Wants=systemd-modules-load.service
+Before=clevo-ec-curve.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/clevo-ec-profile
+ExecStart=/usr/bin/clevo-ec-profile apply
+
+[Install]
+WantedBy=multi-user.target
+Also=clevo-ec-profile-resume.service

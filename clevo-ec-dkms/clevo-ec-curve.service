@@ -1,0 +1,20 @@
+[Unit]
+Description=Clevo/Colorful per-fan custom fan curve (CPU=pwm1, GPU=pwm2)
+Documentation=file:/usr/bin/clevo-ec-curve
+After=multi-user.target clevo-ec-profile.service nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/clevo-ec-curve --config /etc/clevo-ec/curve.conf
+# Fallback safeguard: restore ONLY the clevo_ec hwmon device's fans to EC auto
+ExecStopPost=/bin/sh -c 'for d in /sys/class/hwmon/hwmon*; do [ "$(cat "$d/name" 2>/dev/null)" = "clevo_ec" ] || continue; for ch in 1 2; do [ -e "$d/pwm${ch}_enable" ] && echo 2 > "$d/pwm${ch}_enable" 2>/dev/null || true; done; done'
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

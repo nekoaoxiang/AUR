@@ -1,0 +1,13 @@
+[Unit]
+Description=Re-apply Clevo EC performance profile after resume
+Documentation=file:/usr/bin/clevo-ec-profile
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+ConditionPathExists=/usr/bin/clevo-ec-profile
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/clevo-ec-profile
+ExecStart=/usr/bin/clevo-ec-profile apply
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

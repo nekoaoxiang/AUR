@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+#
+# clevo-ec-guard - Lightweight EC power-limit guard daemon.
+#
+# Re-invokes DD25() via sysfs `power_reapply` when:
+#   1) At daemon start (APPLY_AT_START=1) to clear any stale pre-boot SMU cap
+#   2) On PDFG 1->0 falling edge (WATCH_PDFG=1), when EC stops diverting power to dGPU
+#   3) Optionally every REFRESH seconds (default 0 = off, avoids waking RTD3 dGPU)
+#   4) Backstop: CPU busy >= BUSY_MIN% and max freq <= FREQ_MAX_MHZ for STRIKES polls
+#      (automatically skipped in quiet gear CCMO=0 where low power is expected)
+#
+set -u
+
+_num()   { local v="${1%%#*}"; v="${v//[!0-9]/}"; echo "${v:-$2}"; }
+_strip() { local v="${1%%#*}"; echo "${v%"${v##*[![:space:]]}"}"; }
+
+APPLY_AT_START="$(_num "${APPLY_AT_START:-}" 1)"
+POLL="$(_num           "${POLL:-}"           2)"
+WATCH_PDFG="$(_num     "${WATCH_PDFG:-}"     1)"
+REFRESH="$(_num        "${REFRESH:-}"        0)"
+BUSY_MIN="$(_num       "${BUSY_MIN:-}"       20)"
+FREQ_MAX_MHZ="$(_num   "${FREQ_MAX_MHZ:-}"   1500)"
+STRIKES="$(_num        "${STRIKES:-}"        3)"
+COOLDOWN="$(_num       "${COOLDOWN:-}"       10)"
+WARN_EVERY="$(_num     "${WARN_EVERY:-}"     120)"
+HB_LOG="$(_num         "${HB_LOG:-}"         3600)"
+VERBOSE="$(_num        "${VERBOSE:-}"        0)"
+DRY_RUN="$(_num        "${DRY_RUN:-}"        0)"
+HW="$(_strip           "${HW:-}")"
+
+[ "$POLL" -ge 1 ] || POLL=1
+[ "$STRIKES" -ge 1 ] || STRIKES=1
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+find_hwm() {
+	local d
+	if [ -n "$HW" ]; then
+		echo "$HW"
+		return 0
+	fi
+	for d in /sys/class/hwmon/hwmon*; do
+		[ -r "$d/name" ] || continue
+		if [ "$(cat "$d/name" 2>/dev/null)" = "clevo_ec" ]; then
+			echo "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Pure-bash /proc/stat reader (sets CPU_TOT and CPU_IDLE)
+read_cpu_stat() {
+	local tag u n s id io irq sirq _rest
+	read -r tag u n s id io irq sirq _rest < /proc/stat
+	CPU_TOT=$(( u + n + s + id + io + irq + sirq ))
+	CPU_IDLE=$(( id + io ))
+}
+
+# Pure-bash ec_power reader (sets EC_PDFG and EC_CCMO)
+read_ec_power() {
+	local k v
+	EC_PDFG=""
+	EC_CCMO=""
+	[ -r "$H/ec_power" ] || return 1
+	while IFS='=' read -r k v; do
+		case "$k" in
+			pdfg) EC_PDFG="$v" ;;
+			ccmo) EC_CCMO="$v" ;;
+		esac
+	done < "$H/ec_power"
+}
+
+max_freq_mhz() {
+	local f=0 p v
+	for p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do
+		[ -r "$p" ] || continue
+		read -r v < "$p" || continue
+		v=$(( v / 1000 ))
+		[ "$v" -gt "$f" ] && f=$v
+	done
+	echo "$f"
+}
+
+H="$(find_hwm || true)"
+if [ -z "$H" ]; then
+	log "clevo_ec hwmon device not found (is clevo_ec loaded?)"
+	exit 1
+fi
+if [ ! -e "$H/power_reapply" ]; then
+	log "$H/power_reapply missing"
+	exit 1
+fi
+if [ "$(id -u)" -ne 0 ] && [ "$DRY_RUN" != 1 ]; then
+	log "root privileges required to write $H/power_reapply"
+	exit 1
+fi
+
+RUNNING=1
+trap 'RUNNING=0' INT TERM
+
+log "started: hwmon=$H poll=${POLL}s start_apply=$APPLY_AT_START watch_pdfg=$WATCH_PDFG refresh=${REFRESH}s cooldown=${COOLDOWN}s"
+log "         backstop: busy>=${BUSY_MIN}% && max_freq<=${FREQ_MAX_MHZ}MHz x${STRIKES}"
+
+strikes=0
+last_fix=0
+last_warn=0
+prev_pdfg=""
+read_cpu_stat
+prev_tot=$CPU_TOT
+prev_idle=$CPU_IDLE
+
+do_reapply() {
+	local now reason="$1" quiet="${2:-}"
+	now=$(date +%s)
+	if [ $(( now - last_fix )) -lt "$COOLDOWN" ]; then
+		return 1
+	fi
+	if [ -z "$quiet" ] || [ "$VERBOSE" = 1 ]; then
+		log "power_reapply: $reason"
+	fi
+	if [ "$DRY_RUN" = 1 ]; then
+		[ -z "$quiet" ] && log "  [dry-run] skipping write to $H/power_reapply"
+	else
+		if ! echo 1 > "$H/power_reapply" 2>/dev/null; then
+			log "  failed to write $H/power_reapply"
+		fi
+	fi
+	last_fix=$now
+	return 0
+}
+
+if [ "$APPLY_AT_START" = 1 ]; then
+	do_reapply "startup initialization" || true
+fi
+
+now=$(date +%s)
+next_refresh=$(( now + REFRESH ))
+last_hb=$now
+
+while [ "$RUNNING" = 1 ]; do
+	sleep "$POLL" &
+	wait $! || true
+	[ "$RUNNING" = 1 ] || break
+
+	now=$(date +%s)
+	read_ec_power || true
+
+	# 1) PDFG 1->0 falling edge
+	if [ "$WATCH_PDFG" = 1 ] && [ -n "$EC_PDFG" ]; then
+		if [ "$prev_pdfg" = "1" ] && [ "$EC_PDFG" = "0" ]; then
+			do_reapply "PDFG 1->0 (dGPU power diversion cleared)" || true
+		elif [ "$prev_pdfg" = "0" ] && [ "$EC_PDFG" = "1" ]; then
+			log "PDFG 0->1: EC prioritizing dGPU power (15W CPU cap while active)"
+		fi
+		prev_pdfg="$EC_PDFG"
+	fi
+
+	# 2) Optional periodic refresh (disabled by default to preserve dGPU RTD3)
+	if [ "$REFRESH" -gt 0 ] && [ "$now" -ge "$next_refresh" ]; then
+		do_reapply "periodic refresh (${REFRESH}s)" quiet || true
+		next_refresh=$(( now + REFRESH ))
+	fi
+
+	if [ "$HB_LOG" -gt 0 ] && [ $(( now - last_hb )) -ge "$HB_LOG" ]; then
+		log "heartbeat: max_freq=$(max_freq_mhz)MHz ccmo=${EC_CCMO:-?} pdfg=${EC_PDFG:-?}"
+		last_hb=$now
+	fi
+
+	# 3) Backstop: busy CPU stuck at low frequency (skip quiet gear CCMO=0)
+	read_cpu_stat
+	dt=$(( CPU_TOT - prev_tot ))
+	di=$(( CPU_IDLE - prev_idle ))
+	prev_tot=$CPU_TOT
+	prev_idle=$CPU_IDLE
+	if [ "$dt" -gt 0 ]; then
+		busy=$(( (dt - di) * 100 / dt ))
+	else
+		busy=0
+	fi
+	mf="$(max_freq_mhz)"
+
+	if [ "$EC_CCMO" = "0" ]; then
+		strikes=0
+	elif [ "$busy" -ge "$BUSY_MIN" ] && [ "$mf" -le "$FREQ_MAX_MHZ" ]; then
+		strikes=$(( strikes + 1 ))
+	else
+		strikes=0
+	fi
+
+	if [ "$strikes" -ge "$STRIKES" ]; then
+		if [ "$EC_PDFG" = "1" ]; then
+			if [ $(( now - last_warn )) -ge "$WARN_EVERY" ]; then
+				log "clamped (busy=${busy}% max_freq=${mf}MHz) while PDFG=1; waiting for dGPU to idle"
+				last_warn=$now
+			fi
+		else
+			do_reapply "backstop: busy=${busy}% max_freq=${mf}MHz <= ${FREQ_MAX_MHZ}MHz" || true
+		fi
+		strikes=0
+	fi
+done
+
+log "stopped"

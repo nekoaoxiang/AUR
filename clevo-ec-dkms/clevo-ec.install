@@ -1,0 +1,48 @@
+# Arch/CachyOS install scriptlet for clevo-ec-dkms.
+# DKMS add/build/install/remove is handled by Arch's official alpm hooks
+# (/usr/share/libalpm/hooks/70-dkms-*.hook and 71-dkms-remove.hook).
+
+post_install() {
+	cat <<'MSG'
+
+>> clevo-ec-dkms installed (DKMS build runs automatically via pacman hooks).
+   Load module:
+     sudo modprobe clevo_ec
+     sensors
+
+   Enable EC performance profile on boot (+ resume):
+     sudo clevo-ec-profile check
+     sudo systemctl enable --now clevo-ec-profile
+
+   Enable custom fan curve (uncomment `options clevo_ec pwm_write=1` first):
+     sudo sed -i 's|^#[[:space:]]*options clevo_ec pwm_write=1|options clevo_ec pwm_write=1|' /etc/modprobe.d/clevo-ec.conf
+     sudo modprobe -r clevo_ec && sudo modprobe clevo_ec
+     sudo systemctl enable --now clevo-ec-curve
+     # Edit curves in /etc/clevo-ec/curve.conf
+
+   Battery charge thresholds (works out of the box):
+     sudo clevo-ec-profile battery 80 60
+
+   Optional EC power-limit guard:
+     sudo systemctl enable --now clevo-ec-guard
+MSG
+}
+
+post_upgrade() {
+	cat <<'MSG'
+
+>> clevo-ec-dkms upgraded. After pacman finishes the DKMS hook, reload the module
+   and restart active services (or reboot):
+     sudo systemctl stop clevo-ec-curve clevo-ec-guard 2>/dev/null || true
+     sudo modprobe -r clevo_ec && sudo modprobe clevo_ec
+     sudo systemctl daemon-reload
+     sudo systemctl try-restart clevo-ec-profile clevo-ec-curve clevo-ec-guard
+MSG
+}
+
+pre_remove() {
+	if lsmod | grep -q '^clevo_ec[[:space:]]'; then
+		rmmod clevo_ec 2>/dev/null || \
+			echo ">> clevo_ec is currently in use; reboot after removal to unload."
+	fi
+}

@@ -1,0 +1,145 @@
+# Maintainer: aoxiang1221
+# Clevo/Colorful EC DKMS driver package (verified on COLORFIRE MEOW R16 24H)
+# Arch/CachyOS alpm hooks (70-dkms-install.hook / 70-dkms-upgrade.hook / 71-dkms-remove.hook)
+# automatically handle DKMS add/build/install/remove on package transactions.
+
+pkgname=clevo-ec-dkms
+pkgver=3.0.1
+pkgrel=1
+pkgdesc="Clevo/Colorful EC driver: hwmon fans/temps, keyboard RGB, performance profiles, battery charge thresholds"
+arch=('any')
+url="https://github.com/nekoaoxiang/AUR"
+license=('GPL-2.0-only')
+depends=('dkms' 'python' 'bash')
+optdepends=(
+	'lm_sensors: inspect fans, temperatures, and power caps via sensors'
+	'nvidia-utils: query dGPU temperature when awake in clevo-ec-curve'
+	'power-profiles-daemon: optional EPP profile synchronization'
+)
+provides=('clevo-ec')
+conflicts=('clevo-fan-dkms')
+install=clevo-ec.install
+backup=(
+	'etc/modprobe.d/clevo-ec.conf'
+	'etc/clevo-ec/curve.conf'
+	'etc/default/clevo-ec-profile'
+	'etc/clevo-ec-guard.conf'
+)
+options=('!strip' '!debug')
+
+_dkmsname=clevo-ec
+
+source=(
+	'Makefile'
+	'clevo_ec_regs.h'
+	'clevo_ec.h'
+	'clevo_ec_main.c'
+	'clevo_ec_core.c'
+	'clevo_ec_hwmon.c'
+	'clevo_ec_led.c'
+	'clevo_ec_battery.c'
+	'clevo_ec_profile.c'
+	'clevo_ec_debug.c'
+	'clevo_ec_probe.c'
+	'clevo-ec-curve'
+	'clevo-ec-profile'
+	'clevo-ec-guard'
+	'clevo-ec.modprobe.conf'
+	'clevo-ec.modules-load.conf'
+	'clevo-ec-curve.conf'
+	'clevo-ec-profile.conf'
+	'clevo-ec-guard.conf'
+	'clevo-ec-curve.service'
+	'clevo-ec-profile.service'
+	'clevo-ec-profile-resume.service'
+	'clevo-ec-guard.service'
+)
+sha256sums=(
+	'f34ca80a8ebe2aa2606242955bf6f0f332ba5d169f2b26c30b8211c63109718e'
+	'7ed7157d151f6d65f7b5b7fa9f6a14b6a84d78c94a7c1fb5becc652d30af9f43'
+	'8ffda058dea86f070155f9fd523a658f369f1b93538f71d4b2bf8f8ab8096ecc'
+	'094976d57bf391054e020350283eede29b83484362685d293b9e7cdce91256ef'
+	'5d29b79fd2d6e8e671310e58bf45e98917f158383c0862eb0e010aa3b6f49e65'
+	'358696e53b2440522ebf0018570765f059ee8ab27be8b891df61fe90fb823619'
+	'9420f7fae09300c5362baf3964e1e05503245a32554ea211f74e3f40133b64e6'
+	'921d31aba544eeffc3e046b4d9316c8d626d8daaa469674ba52b964bb9ede6de'
+	'644dc978aea86a7dc507b4e7bf815d60c68985b5f7f604d4a9a2a49a1d97ba53'
+	'1fc1611449511ae7fea86b65ad5c0d2d7a1de1d23a80bece8fbce2f2334379c3'
+	'438ade113d11c96214d64e7fb53c7585eea8baca23e7a381ac72ab45e80dd84f'
+	'50e2982aa58c0426c8db3b9e0562394c73bc28aaae899f7cb688c61402eac2c9'
+	'311b87422b57573a672531bbb69fab16160668d7bfb1cb7167faa19ba79e0798'
+	'6fa0517ac3606ece2c1fe6f24b1ea9eee05b46f6f7050d4a81e64ef2aa6eb0a8'
+	'bac18d8d7b07e43cba069e4e06de2d3fee95bc63b6aeedb7ce4b3c43ddf944a9'
+	'62082ce579a5170c65eb413eca8b58c67d0714c2bce79ffa284f6b57e2b8d486'
+	'2f7a3266a97aec4e6e78f950ebfffeb9626f869759831fd9708a4bde638a546b'
+	'ac2368a25547665544a75e1ebb565eac5940939f0feebb34d3cd1219806da2ad'
+	'05e03b1afef348559c7b4ac5705f2cc5570b14db9afefba1af931b36731daba1'
+	'47a526b28210f34d30f2100a0d4f287595cff932630b123c25cccd958b3dafc9'
+	'38fa8de6434f184fc9dca8d7992d7bf8546e225ff377135b55011f17df2e6d30'
+	'f0ee5fa880ca1528facd8e72574508f1344c616505d6f48c18e457f537b9b89e'
+	'3a95a903437a07eb6208d492598d78aae344bf9723e821bb3b15b56ef9ba9d5f'
+)
+
+package() {
+	local d="$pkgdir/usr/src/${_dkmsname}-${pkgver}"
+
+	# ---- DKMS kernel module sources ----
+	install -dm755 "$d"
+	install -m644 \
+		Makefile \
+		clevo_ec_regs.h \
+		clevo_ec.h \
+		clevo_ec_main.c \
+		clevo_ec_core.c \
+		clevo_ec_hwmon.c \
+		clevo_ec_led.c \
+		clevo_ec_battery.c \
+		clevo_ec_profile.c \
+		clevo_ec_debug.c \
+		clevo_ec_probe.c \
+		"$d/"
+
+	cat > "$d/dkms.conf" <<CONF
+PACKAGE_NAME="${_dkmsname}"
+PACKAGE_VERSION="${pkgver}"
+BUILT_MODULE_NAME[0]="clevo_ec"
+BUILT_MODULE_NAME[1]="clevo_ec_probe"
+DEST_MODULE_LOCATION[0]="/kernel/drivers/platform/x86"
+DEST_MODULE_LOCATION[1]="/kernel/drivers/platform/x86"
+MAKE[0]="make KDIR=/usr/lib/modules/\${kernelver}/build"
+AUTOINSTALL="yes"
+CONF
+
+	# ---- Kernel module configs ----
+	install -Dm644 clevo-ec.modprobe.conf \
+		"$pkgdir/etc/modprobe.d/clevo-ec.conf"
+	install -Dm644 clevo-ec.modules-load.conf \
+		"$pkgdir/etc/modules-load.d/clevo-ec.conf"
+
+	# ---- Userspace tools & configs ----
+	install -Dm755 clevo-ec-curve   "$pkgdir/usr/bin/clevo-ec-curve"
+	install -Dm755 clevo-ec-profile "$pkgdir/usr/bin/clevo-ec-profile"
+	install -Dm755 clevo-ec-guard   "$pkgdir/usr/bin/clevo-ec-guard"
+
+	install -Dm644 clevo-ec-curve.conf   "$pkgdir/etc/clevo-ec/curve.conf"
+	install -Dm644 clevo-ec-profile.conf "$pkgdir/etc/default/clevo-ec-profile"
+	install -Dm644 clevo-ec-guard.conf   "$pkgdir/etc/clevo-ec-guard.conf"
+
+	# ---- Systemd units ----
+	install -Dm644 clevo-ec-curve.service \
+		"$pkgdir/usr/lib/systemd/system/clevo-ec-curve.service"
+	install -Dm644 clevo-ec-profile.service \
+		"$pkgdir/usr/lib/systemd/system/clevo-ec-profile.service"
+	install -Dm644 clevo-ec-profile-resume.service \
+		"$pkgdir/usr/lib/systemd/system/clevo-ec-profile-resume.service"
+	install -Dm644 clevo-ec-guard.service \
+		"$pkgdir/usr/lib/systemd/system/clevo-ec-guard.service"
+
+	# ---- License ----
+	install -dm755 "$pkgdir/usr/share/licenses/$pkgname"
+	cat > "$pkgdir/usr/share/licenses/$pkgname/LICENSE" <<'LIC'
+SPDX-License-Identifier: GPL-2.0-only
+This driver is licensed under the GNU General Public License v2.0 only.
+See https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+LIC
+}

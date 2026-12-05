@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""
+clevo-ec-curve - Per-fan userspace thermal curve daemon for clevo_ec.
+
+Controls CPU fan (pwm1) from EC temp1_input and GPU fan (pwm2) from nvidia-smi
+without waking an RTD3-suspended dGPU.
+
+Optional configuration file: /etc/clevo-ec/curve.conf (INI format).
+"""
+
+import argparse
+import configparser
+import glob
+import os
+import signal
+import subprocess
+import sys
+import time
+
+DEFAULT_CONFIG_PATH = "/etc/clevo-ec/curve.conf"
+HWMON_NAME = "clevo_ec"
+PWM_WRITE_PARAM = "/sys/module/clevo_ec/parameters/pwm_write"
+
+DEFAULTS = {
+    "interval": 2.0,
+    "min_duty": 60,
+    "max_duty": 200,
+    "gpu_off_duty": 60,
+    "hot_temp": 100,
+    "hot_clear": 96,
+    "panic_temp": 104,
+    "panic_clear": 98,
+    "cpu_curve": [(55, 100), (65, 140), (75, 180), (85, 200)],
+    "gpu_curve": [(50, 90), (60, 120), (70, 160), (80, 190)],
+}
+
+
+def parse_curve(raw: str) -> list[tuple[int, int]]:
+    """Parse '55:100, 65:140, 75:180, 85:200' into sorted [(temp, duty), ...]."""
+    points = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        t_s, d_s = item.split(":", 1)
+        points.append((int(t_s.strip()), int(d_s.strip())))
+    if not points:
+        raise ValueError("curve cannot be empty")
+    points.sort(key=lambda p: p[0])
+    return points
+
+
+def load_config(path: str | None) -> dict:
+    cfg = dict(DEFAULTS)
+    if not path or not os.path.isfile(path):
+        return cfg
+
+    cp = configparser.ConfigParser()
+    cp.read(path, encoding="utf-8")
+
+    if cp.has_section("general"):
+        sec = cp["general"]
+        cfg["interval"] = sec.getfloat("interval", cfg["interval"])
+        cfg["min_duty"] = sec.getint("min_duty", cfg["min_duty"])
+        cfg["max_duty"] = sec.getint("max_duty", cfg["max_duty"])
+        cfg["gpu_off_duty"] = sec.getint("gpu_off_duty", cfg["gpu_off_duty"])
+
+    if cp.has_section("thermal"):
+        sec = cp["thermal"]
+        cfg["hot_temp"] = sec.getint("hot_temp", cfg["hot_temp"])
+        cfg["hot_clear"] = sec.getint("hot_clear", cfg["hot_clear"])
+        cfg["panic_temp"] = sec.getint("panic_temp", cfg["panic_temp"])
+        cfg["panic_clear"] = sec.getint("panic_clear", cfg["panic_clear"])
+
+    if cp.has_section("curves"):
+        sec = cp["curves"]
+        if "cpu" in sec:
+            cfg["cpu_curve"] = parse_curve(sec["cpu"])
+        if "gpu" in sec:
+            cfg["gpu_curve"] = parse_curve(sec["gpu"])
+
+    return cfg
+
+
+def read_text(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_int(path: str) -> int | None:
+    s = read_text(path)
+    if s is None:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def find_hwmon(name: str) -> str | None:
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if read_text(os.path.join(d, "name")) == name:
+            return d
+    return None
+
+
+def find_nvidia_pci() -> str | None:
+    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        vendor = read_text(os.path.join(d, "vendor"))
+        cls = read_text(os.path.join(d, "class"))
+        if vendor == "0x10de" and cls and cls.startswith("0x03"):
+            return d
+    return None
+
+
+def interp(curve: list[tuple[int, int]], temp: int) -> int:
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    if temp >= curve[-1][0]:
+        return curve[-1][1]
+    for (t0, d0), (t1, d1) in zip(curve, curve[1:]):
+        if t0 <= temp <= t1:
+            if t1 == t0:
+                return d1
+            return round(d0 + (d1 - d0) * (temp - t0) / (t1 - t0))
+    return curve[-1][1]
+
+
+class FanController:
+    def __init__(self, hwmon: str, cfg: dict, dry_run: bool):
+        self.hwmon = hwmon
+        self.cfg = cfg
+        self.dry_run = dry_run
+        self.nvidia_pci = find_nvidia_pci()
+        self.channels = [
+            ch for ch in (1, 2)
+            if os.path.exists(os.path.join(hwmon, f"pwm{ch}"))
+        ]
+        self.last: dict[str, int] = {}
+        self.panicked = False
+        self.hot = False
+
+    def clamp(self, val: int) -> int:
+        return max(self.cfg["min_duty"], min(self.cfg["max_duty"], int(val)))
+
+    def write_attr(self, attr: str, val: int, force: bool = False) -> bool:
+        if not force and self.last.get(attr) == val:
+            return True
+        if self.dry_run:
+            self.last[attr] = val
+            return True
+        try:
+            with open(os.path.join(self.hwmon, attr), "w", encoding="utf-8") as f:
+                f.write(str(val))
+            self.last[attr] = val
+            return True
+        except OSError as e:
+            print(f"clevo-ec-curve: write {attr}={val} failed: {e}", file=sys.stderr, flush=True)
+            return False
+
+    def gpu_suspended(self) -> bool | None:
+        if not self.nvidia_pci:
+            return None
+        status = read_text(os.path.join(self.nvidia_pci, "power", "runtime_status"))
+        if status is None:
+            return None
+        return status == "suspended"
+
+    def read_gpu_temp(self, is_suspended: bool | None) -> int | None:
+        # Never call nvidia-smi while dGPU is suspended in RTD3 (calling it wakes dGPU).
+        if is_suspended:
+            return None
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                return int(out.stdout.strip().splitlines()[0])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def to_auto(self) -> None:
+        for ch in self.channels:
+            self.write_attr(f"pwm{ch}_enable", 2, force=True)
+        self.last.clear()
+        print("clevo-ec-curve: restored fans to EC auto", flush=True)
+
+    def to_manual(self) -> None:
+        for ch in self.channels:
+            self.write_attr(f"pwm{ch}_enable", 1, force=True)
+        # Clear cached duties so the next tick immediately pushes target PWM values.
+        self.last.clear()
+        print("clevo-ec-curve: engaged manual fan control", flush=True)
+
+    def ensure_manual(self) -> None:
+        if self.dry_run or self.panicked:
+            return
+        for ch in self.channels:
+            if read_int(os.path.join(self.hwmon, f"pwm{ch}_enable")) == 2:
+                print(f"clevo-ec-curve: pwm{ch}_enable reset to auto (resume/EC); re-engaging", flush=True)
+                self.to_manual()
+                return
+
+    def tick(self) -> None:
+        raw_cpu = read_int(os.path.join(self.hwmon, "temp1_input"))
+        if raw_cpu is None:
+            return
+        cpu = raw_cpu // 1000
+
+        # >= panic_temp: hand control back to EC until cooled to <= panic_clear
+        if cpu >= self.cfg["panic_temp"]:
+            if not self.panicked:
+                print(f"!! CPU {cpu}C >= {self.cfg['panic_temp']}C: releasing to EC auto", flush=True)
+                self.to_auto()
+                self.panicked = True
+            return
+        if self.panicked:
+            if cpu <= self.cfg["panic_clear"]:
+                print(f"CPU cooled to {cpu}C <= {self.cfg['panic_clear']}C: resuming manual curve", flush=True)
+                self.to_manual()
+                self.panicked = False
+            else:
+                return
+
+        self.ensure_manual()
+
+        # >= hot_temp: force max_duty until cooled to <= hot_clear
+        if cpu >= self.cfg["hot_temp"]:
+            self.hot = True
+        elif self.hot and cpu <= self.cfg["hot_clear"]:
+            self.hot = False
+
+        if self.hot:
+            d1 = self.cfg["max_duty"]
+            line = f"CPU {cpu:2d}C -> pwm1={d1:3d} (HOT)"
+        else:
+            d1 = self.clamp(interp(self.cfg["cpu_curve"], cpu))
+            line = f"CPU {cpu:2d}C -> pwm1={d1:3d}"
+        self.write_attr("pwm1", d1)
+
+        if 2 in self.channels:
+            susp = self.gpu_suspended()
+            if self.hot:
+                d2 = self.cfg["max_duty"]
+                self.write_attr("pwm2", d2)
+                line += f"   GPU HOT -> pwm2={d2:3d}"
+            elif susp:
+                d2 = self.cfg["gpu_off_duty"]
+                self.write_attr("pwm2", d2)
+                line += f"   GPU RTD3(off) -> pwm2={d2:3d}"
+            else:
+                gpu = self.read_gpu_temp(susp)
+                if gpu is not None:
+                    d2 = self.clamp(interp(self.cfg["gpu_curve"], gpu))
+                    self.write_attr("pwm2", d2)
+                    line += f"   GPU {gpu:2d}C -> pwm2={d2:3d}"
+                else:
+                    line += "   GPU n/a"
+
+        print(line, flush=True)
+
+
+def check_preflight(hwmon: str, dry_run: bool) -> int:
+    pw = read_text(PWM_WRITE_PARAM)
+    if pw is not None and pw not in ("Y", "1", "y"):
+        print(
+            "clevo-ec-curve: module loaded with pwm_write=0 (pwm* is read-only).\n"
+            "  Enable in /etc/modprobe.d/clevo-ec.conf:\n"
+            "    sudo sed -i 's|^#[[:space:]]*options clevo_ec pwm_write=1|options clevo_ec pwm_write=1|' "
+            "/etc/modprobe.d/clevo-ec.conf\n"
+            "    sudo modprobe -r clevo_ec && sudo modprobe clevo_ec\n"
+            "    sudo systemctl start clevo-ec-curve",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not dry_run and os.geteuid() != 0 and not os.access(os.path.join(hwmon, "pwm1"), os.W_OK):
+        print(f"clevo-ec-curve: {hwmon}/pwm1 not writable (run as root)", file=sys.stderr)
+        return 2
+
+    if read_int(os.path.join(hwmon, "pwm1_enable")) == 0:
+        print(
+            "clevo-ec-curve: warning: pwm1_enable=0 (Fn+1 max-fan active); "
+            "manual curve will not take effect until Fn+1 is toggled off.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Clevo EC per-fan thermal curve daemon")
+    ap.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to curve.conf")
+    ap.add_argument("--dry-run", action="store_true", help="Print decisions without writing sysfs")
+    ap.add_argument("--interval", type=float, default=None, help="Polling interval in seconds")
+    args = ap.parse_args()
+
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError, configparser.Error) as e:
+        print(f"clevo-ec-curve: invalid config {args.config}: {e}", file=sys.stderr)
+        return 2
+
+    if args.interval is not None:
+        cfg["interval"] = max(0.5, args.interval)
+
+    hwmon = find_hwmon(HWMON_NAME)
+    if not hwmon:
+        print("clevo-ec-curve: clevo_ec hwmon device not found (is clevo_ec loaded?)", file=sys.stderr)
+        return 1
+
+    rc = check_preflight(hwmon, args.dry_run)
+    if rc != 0:
+        return rc
+
+    ctrl = FanController(hwmon, cfg, args.dry_run)
+    running = True
+
+    def handle_stop(signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+
+    print(
+        f"clevo-ec-curve: hwmon={hwmon} channels={ctrl.channels} "
+        f"interval={cfg['interval']:.1f}s dry_run={args.dry_run}",
+        flush=True,
+    )
+    print(f"  CPU curve: {cfg['cpu_curve']}  GPU curve: {cfg['gpu_curve']}", flush=True)
+    print(
+        f"  Thermal guard: hot>={cfg['hot_temp']}C (clear<={cfg['hot_clear']}C), "
+        f"panic>={cfg['panic_temp']}C (clear<={cfg['panic_clear']}C)",
+        flush=True,
+    )
+
+    try:
+        if not args.dry_run:
+            ctrl.to_manual()
+        while running:
+            ctrl.tick()
+            deadline = time.monotonic() + cfg["interval"]
+            while running and time.monotonic() < deadline:
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    finally:
+        if not args.dry_run and not ctrl.panicked:
+            ctrl.to_auto()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
