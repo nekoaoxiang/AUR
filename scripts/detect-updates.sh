@@ -11,6 +11,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../repo.conf
 source "$ROOT_DIR/repo.conf"
 
+PKGS_DIR="${PKGS_DIR:-$ROOT_DIR/pkgs}"
 MANUAL_PACKAGES="${MANUAL_PACKAGES:-}"
 FORCE_REBUILD_ALL="${FORCE_REBUILD_ALL:-false}"
 REPO_OWNER_NAME="${REPO_OWNER_NAME:-${GITHUB_REPOSITORY:-}}"
@@ -37,7 +38,7 @@ download_existing_db() {
   fi
 
   local url="https://github.com/${REPO_OWNER_NAME}/releases/download/${RELEASE_TAG}/${REPO_NAME}.db.tar.gz"
-  if curl -fsSL "$url" -o "$DB_FILE" 2>/dev/null; then
+  if curl -fsSL --retry 3 "$url" -o "$DB_FILE" 2>/dev/null; then
     echo "已通过 HTTPS 拉取线上数据库 ${REPO_NAME}.db.tar.gz" >&2
   else
     rm -f "$DB_FILE"
@@ -50,11 +51,12 @@ if [[ "$FORCE_REBUILD_ALL" != "true" && -z "$MANUAL_PACKAGES" ]]; then
 fi
 
 RESULT_JSON="$(
-  ROOT_DIR="$ROOT_DIR" \
+  PKGS_DIR="$PKGS_DIR" \
   DB_FILE="$DB_FILE" \
   ARCH="$ARCH" \
   MANUAL_PACKAGES="$MANUAL_PACKAGES" \
   FORCE_REBUILD_ALL="$FORCE_REBUILD_ALL" \
+  GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" \
   python3 - <<'PY'
 import json
 import os
@@ -64,12 +66,12 @@ import sys
 import tarfile
 from pathlib import Path
 
-root_dir = Path(os.environ["ROOT_DIR"])
-pkgs_dir = root_dir / "pkgs"
+pkgs_dir = Path(os.environ["PKGS_DIR"])
 db_file = Path(os.environ["DB_FILE"])
 target_arch = os.environ["ARCH"]
 manual_raw = os.environ.get("MANUAL_PACKAGES", "").strip()
 force_all = os.environ.get("FORCE_REBUILD_ALL", "false").lower() == "true"
+summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
 
 if not pkgs_dir.is_dir():
     print("[]")
@@ -77,7 +79,7 @@ if not pkgs_dir.is_dir():
 
 all_dirs = sorted(
     p.name for p in pkgs_dir.iterdir()
-    if p.is_dir() and (p / "PKGBUILD").is_file()
+    if p.is_dir() and not p.name.startswith(".") and (p / "PKGBUILD").is_file()
 )
 
 def parse_pkgbuild(pkg_dir: Path):
@@ -128,18 +130,22 @@ def read_db_versions(path: Path) -> dict[str, str]:
     return versions
 
 selected: list[str] = []
+rows: list[tuple[str, str, str]] = []
 
 if force_all:
     selected = all_dirs
+    for name in all_dirs:
+        rows.append((name, "🔨 强制重建", "force_rebuild_all=true"))
     print(f"[force] 全量重建: {selected}", file=sys.stderr)
 elif manual_raw:
     requested = [x.strip() for x in re.split(r"[,\s]+", manual_raw) if x.strip()]
     for name in requested:
         if name not in all_dirs:
-            print(f"错误: 指定的包目录不存在或缺少 PKGBUILD: pkgs/{name}", file=sys.stderr)
+            print(f"错误: 指定的包目录不存在或缺少 PKGBUILD: {pkgs_dir / name}", file=sys.stderr)
             sys.exit(1)
         if name not in selected:
             selected.append(name)
+            rows.append((name, "🔨 指定构建", "manual / auto-update"))
     print(f"[manual] 指定构建: {selected}", file=sys.stderr)
 else:
     db_versions = read_db_versions(db_file)
@@ -147,7 +153,9 @@ else:
         pkg_dir = pkgs_dir / name
         pkgnames, version, arches = parse_pkgbuild(pkg_dir)
         if target_arch not in arches and "any" not in arches:
-            print(f"[skip] {name}: 不支持架构 {target_arch} (arch={arches})", file=sys.stderr)
+            msg = f"不支持架构 {target_arch} (arch={arches})"
+            print(f"[skip] {name}: {msg}", file=sys.stderr)
+            rows.append((name, "⏭️ 跳过", msg))
             continue
 
         reasons = []
@@ -160,9 +168,21 @@ else:
 
         if reasons:
             selected.append(name)
-            print(f"[build] {name} ({'; '.join(reasons)})", file=sys.stderr)
+            detail = "; ".join(reasons)
+            print(f"[build] {name} ({detail})", file=sys.stderr)
+            rows.append((name, "🔨 待构建", detail))
         else:
-            print(f"[skip]  {name} (线上已是 {version}；若需强制重编请递增 pkgrel 或手动触发)", file=sys.stderr)
+            msg = f"线上已是 {version}"
+            print(f"[skip]  {name} ({msg}；若需强制重编请递增 pkgrel 或手动触发)", file=sys.stderr)
+            rows.append((name, "✅ 已最新", msg))
+
+if summary_path and rows:
+    with open(summary_path, "a", encoding="utf-8") as sf:
+        sf.write("### 🔍 增量构建检测结果\n\n")
+        sf.write("| 包目录 | 状态 | 说明 |\n| :--- | :--- | :--- |\n")
+        for name, status, detail in rows:
+            sf.write(f"| `{name}` | {status} | {detail} |\n")
+        sf.write("\n")
 
 print(json.dumps(selected, separators=(",", ":")))
 PY

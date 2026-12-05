@@ -2,8 +2,8 @@ name: Auto Update Packages
 
 on:
   schedule:
-    # 每 6 小时检查一次上游新版本（UTC 00:15, 06:15, 12:15, 18:15）
-    - cron: '15 */6 * * *'
+    # 每天检查 2 次：北京时间 06:00（UTC 22:00）与 18:00（UTC 10:00）
+    - cron: '0 10,22 * * *'
   workflow_dispatch:
 
 permissions:
@@ -22,11 +22,19 @@ jobs:
     outputs:
       pushed: ${{ steps.commit.outputs.pushed }}
       updated_packages: ${{ steps.nvcheck.outputs.updated_packages }}
+      failed_packages: ${{ steps.nvcheck.outputs.failed_packages }}
       commit_sha: ${{ steps.commit.outputs.commit_sha }}
     steps:
-      - name: Checkout repository
+      - name: Checkout infra (main)
         uses: actions/checkout@v4
         with:
+          ref: main
+
+      - name: Checkout packages branch
+        uses: actions/checkout@v4
+        with:
+          ref: packages
+          path: pkgs
           fetch-depth: 0
 
       - name: Run nvchecker & update PKGBUILDs
@@ -35,17 +43,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/auto-update.sh
 
-      - name: Commit and push updated PKGBUILDs
+      - name: Commit and push updated PKGBUILDs to packages branch
         id: commit
         if: steps.nvcheck.outputs.has_updates == 'true'
         env:
           COMMIT_MSG: ${{ steps.nvcheck.outputs.commit_message }}
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/pkgs"
+          cd "$GITHUB_WORKSPACE/pkgs"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add pkgs/
+          git add -A
           if git diff --cached --quiet; then
             echo "没有实际文件变更，跳过提交。"
             echo "pushed=false" >> "$GITHUB_OUTPUT"
@@ -53,9 +62,9 @@ jobs:
           fi
 
           git commit -m "$COMMIT_MSG"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          git push origin HEAD:packages
           SHA="$(git rev-parse HEAD)"
-          echo "已提交并推送更新: $SHA"
+          echo "已提交并推送更新至 packages 分支: $SHA"
           {
             echo "pushed=true"
             echo "commit_sha=${SHA}"
@@ -68,5 +77,16 @@ jobs:
     uses: ./.github/workflows/build-and-publish.yml
     with:
       packages: ${{ needs.update.outputs.updated_packages }}
-      ref: ${{ needs.update.outputs.commit_sha }}
+      packages_ref: ${{ needs.update.outputs.commit_sha }}
     secrets: inherit
+
+  report-failures:
+    name: Report Failed Package Updates
+    needs: [update, build-and-publish]
+    if: ${{ always() && needs.update.outputs.failed_packages != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail job so GitHub notifies about broken upstream updates
+        run: |
+          echo "::error::以下软件包自动更新失败（其余成功包已正常发布）: ${{ needs.update.outputs.failed_packages }}"
+          exit 1

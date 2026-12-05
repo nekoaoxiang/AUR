@@ -5,12 +5,14 @@ set -euo pipefail
 # 在 Arch Linux 容器内运行（需要 nvchecker, pacman-contrib, python, git, curl）
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PKGS_DIR="${PKGS_DIR:-$ROOT_DIR/pkgs}"
 cd "$ROOT_DIR"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# 1. 确保依赖与非 root 构建用户（updpkgsums 内部调用 makepkg -g，禁止 root 运行）
+# 1. 加速 pacman 并安装依赖、准备非 root 构建用户（updpkgsums 禁止 root 运行）
+sed -i 's/^#ParallelDownloads/ParallelDownloads/' /etc/pacman.conf || true
 pacman -Syu --noconfirm --needed nvchecker pacman-contrib python python-packaging git curl sudo
 if ! id -u builder >/dev/null 2>&1; then
   useradd -m builder
@@ -23,7 +25,7 @@ NEW_VER_JSON="$WORK_DIR/new_ver.json"
 KEYFILE_TOML="$WORK_DIR/keyfile.toml"
 
 HAS_CONFIG="$(
-  ROOT_DIR="$ROOT_DIR" \
+  PKGS_DIR="$PKGS_DIR" \
   CONFIG_TOML="$CONFIG_TOML" \
   OLD_VER_JSON="$OLD_VER_JSON" \
   NEW_VER_JSON="$NEW_VER_JSON" \
@@ -34,8 +36,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-root_dir = Path(os.environ["ROOT_DIR"])
-pkgs_dir = root_dir / "pkgs"
+pkgs_dir = Path(os.environ["PKGS_DIR"])
 config_toml = Path(os.environ["CONFIG_TOML"])
 old_ver_json = Path(os.environ["OLD_VER_JSON"])
 new_ver_json = Path(os.environ["NEW_VER_JSON"])
@@ -59,7 +60,7 @@ lines = [
 old_data = {}
 
 if pkgs_dir.is_dir():
-    for pkg_dir in sorted(p for p in pkgs_dir.iterdir() if p.is_dir()):
+    for pkg_dir in sorted(p for p in pkgs_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
         nv_file = pkg_dir / ".nvchecker.toml"
         pb_file = pkg_dir / "PKGBUILD"
         if not (nv_file.is_file() and pb_file.is_file()):
@@ -70,7 +71,6 @@ if pkgs_dir.is_dir():
         if not sections:
             continue
 
-        # 优先取与目录同名的 section，否则取第一个 section
         sec_name = pkg_dir.name if pkg_dir.name in cfg else sections[0]
         sec_cfg = cfg[sec_name]
 
@@ -109,10 +109,11 @@ PY
 )"
 
 if [[ "$HAS_CONFIG" != "true" ]]; then
-  echo "未发现任何 pkgs/*/.nvchecker.toml，跳过自动更新。"
+  echo "未发现任何 ${PKGS_DIR}/*/.nvchecker.toml，跳过自动更新。"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     echo "has_updates=false" >> "$GITHUB_OUTPUT"
     echo "updated_packages=" >> "$GITHUB_OUTPUT"
+    echo "failed_packages=" >> "$GITHUB_OUTPUT"
   fi
   exit 0
 fi
@@ -147,10 +148,7 @@ def load_versions(path: Path) -> dict[str, str]:
     data = raw.get("data", raw) if isinstance(raw, dict) and raw.get("version") == 2 else raw
     out = {}
     for k, v in data.items():
-        if isinstance(v, dict):
-            ver = v.get("version")
-        else:
-            ver = v
+        ver = v.get("version") if isinstance(v, dict) else v
         if ver is not None:
             out[k] = str(ver)
     return out
@@ -165,24 +163,16 @@ for pkg, nv in sorted(new_v.items()):
 PY
 )
 
-if [[ "${#UPDATES[@]}" -eq 0 ]]; then
-  echo "所有包均已是最新版本。"
-  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    echo "has_updates=false" >> "$GITHUB_OUTPUT"
-    echo "updated_packages=" >> "$GITHUB_OUTPUT"
-  fi
-  exit 0
-fi
-
 UPDATED_PKGS=()
 COMMIT_LINES=()
 FAILED_PKGS=()
+SUMMARY_ROWS=()
 
 for entry in "${UPDATES[@]}"; do
   IFS=$'\t' read -r pkg old_ver new_ver <<< "$entry"
   echo "=== 发现更新: ${pkg} (${old_ver} -> ${new_ver}) ==="
 
-  pkg_dir="$ROOT_DIR/pkgs/$pkg"
+  pkg_dir="$PKGS_DIR/$pkg"
   stage_dir="$WORK_DIR/stage/$pkg"
   rm -rf "$stage_dir"
   mkdir -p "$stage_dir"
@@ -209,7 +199,7 @@ if n2 != 1:
 pb.write_text(text, encoding="utf-8")
 PY
 
-    # 若存在自定义更新钩子则执行（例如反查官方 build id）
+    # 若存在自定义更新钩子则执行（例如反查官方 build id 或同步 lockfile）
     if [[ -f ".update-hook.sh" ]]; then
       echo "执行 ${pkg}/.update-hook.sh..."
       OLD_VER="$old_ver" NEW_VER="$new_ver" bash ".update-hook.sh"
@@ -226,23 +216,44 @@ PY
     cp "$stage_dir/PKGBUILD" "$pkg_dir/PKGBUILD"
     UPDATED_PKGS+=("$pkg")
     COMMIT_LINES+=("${pkg}: ${old_ver} -> ${new_ver}")
+    SUMMARY_ROWS+=("| \`${pkg}\` | ✅ 已更新 | \`${old_ver}\` -> \`${new_ver}\` |")
     echo "更新成功: ${pkg} (${old_ver} -> ${new_ver})"
   else
     echo "::warning::自动更新 ${pkg} (${old_ver} -> ${new_ver}) 失败，已跳过此包以不影响其他包"
-    FAILED_PKGS+=("${pkg} (${old_ver} -> ${new_ver})")
+    FAILED_PKGS+=("${pkg}")
+    SUMMARY_ROWS+=("| \`${pkg}\` | ❌ 更新失败 | \`${old_ver}\` -> \`${new_ver}\`（已跳过） |")
   fi
 done
 
+# 输出摘要到 GitHub Actions Step Summary
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  {
+    echo "### 🔄 自动版本检查摘要"
+    echo ""
+    if [[ "${#SUMMARY_ROWS[@]}" -eq 0 ]]; then
+      echo "所有配置了 \`.nvchecker.toml\` 的包均已是最新版本。"
+    else
+      echo "| 包目录 | 状态 | 版本变化 |"
+      echo "| :--- | :--- | :--- |"
+      printf '%s\n' "${SUMMARY_ROWS[@]}"
+    fi
+    echo ""
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
+
+FAILED_CSV="$(IFS=,; echo "${FAILED_PKGS[*]}")"
 if [[ "${#FAILED_PKGS[@]}" -gt 0 ]]; then
-  echo "以下包自动更新失败（可检查上游资产或钩子脚本）:"
-  printf '  - %s\n' "${FAILED_PKGS[@]}"
+  echo "以下包自动更新失败（可检查上游资产或钩子脚本）: ${FAILED_CSV}"
 fi
 
 if [[ "${#UPDATED_PKGS[@]}" -eq 0 ]]; then
   echo "没有成功更新的包。"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    echo "has_updates=false" >> "$GITHUB_OUTPUT"
-    echo "updated_packages=" >> "$GITHUB_OUTPUT"
+    {
+      echo "has_updates=false"
+      echo "updated_packages="
+      echo "failed_packages=${FAILED_CSV}"
+    } >> "$GITHUB_OUTPUT"
   fi
   exit 0
 fi
@@ -261,6 +272,7 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "has_updates=true"
     echo "updated_packages=${UPDATED_CSV}"
+    echo "failed_packages=${FAILED_CSV}"
     echo "commit_message=${COMMIT_MSG}"
   } >> "$GITHUB_OUTPUT"
 fi

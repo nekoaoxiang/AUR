@@ -1,3 +1,6 @@
+# 本地检出 packages 分支（或 worktree）测试时忽略 pkgs/
+pkgs/
+
 # Arch Linux build artifacts
 *.pkg.tar.zst
 *.pkg.tar.zst.sig
@@ -8,6 +11,7 @@
 src/
 pkg/
 out/
+artifacts/
 .work/
 
 # Editor / OS junk
