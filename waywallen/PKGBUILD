@@ -65,6 +65,8 @@ source=(
   "git+https://github.com/vecren/vrento.git#commit=${_vrento_commit}"
   "git+https://github.com/hypengw/QmlMaterial.git#commit=${_qml_material_commit}"
 )
+# QmlMaterial 为 Git LFS 仓库，不同环境安装 git-lfs 与否会导致 git archive 哈希不一致，
+# 其已由 40 位 commit 哈希锁定，故校验和显式设为 SKIP。
 sha256sums=(
   'c2a0154cd7ee3a28307ba6ef9dcd757003248010f87a68e32b613d01280132e9'
   '03c85e20d4a80e20552f6f2e6655409d68ebaac554dd0044e4c0b150a386f355'
@@ -72,7 +74,7 @@ sha256sums=(
   '77faa4eee4ecea3eef6a1848d3c22e6cececbe68e33f4f9ed9cff4f8fc7d605d'
   'd91f9736bc0445592316a2f956a95c17da5fcaa21f7f79f8af319c040a1cee61'
   '4c46799da28f2ad621d35eee7587fd2574ec3c50721e83f389474d0f98c45cbc'
-  'e2be7ff53b4b21abd6c4ce518f07023ccdd56a6c99bd3280a5a4d811a051f172c'
+  'SKIP'
 )
 
 prepare() {
