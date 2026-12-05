@@ -44,6 +44,7 @@
 ├── .github/workflows/
 │   └── build.yml                       # 极简触发器：push 后调用 main 分支的 build-and-publish.yml
 ├── antigravity-cn/                     # Google Antigravity + 社区深度汉化
+├── clevo-ec-dkms/                      # 蓝天/七彩虹笔记本 EC DKMS 内核驱动与用户态工具
 ├── lito-bin/                           # Lito C++ 构建工具（waywallen 构建依赖）
 ├── open-wallpaper-engine/              # Wallpaper Engine 场景/网页渲染插件（链接系统 FFmpeg/CEF）
 ├── waywallen/                          # Waywallen 壁纸管理器（原生源码构建，非 AppImage）
@@ -66,6 +67,7 @@ Server = https://github.com/nekoaoxiang/AUR/releases/download/$arch
 ```bash
 sudo pacman -Syu
 sudo pacman -S antigravity-cn
+sudo pacman -S clevo-ec-dkms
 sudo pacman -S waywallen waywallen-display open-wallpaper-engine # 如需 KDE/GNOME 可选装 plasma-wallpaper-waywallen 或 gnome-shell-extension-waywallen
 ```
 
