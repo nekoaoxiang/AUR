@@ -205,10 +205,70 @@ PY
       OLD_VER="$old_ver" NEW_VER="$new_ver" bash ".update-hook.sh"
     fi
 
+    # 记录更新前显式标记为 SKIP 的校验和位置（例如带固定 commit 的 Git LFS 仓库），
+    # 防止 updpkgsums 因容器是否安装 git-lfs 产生不同归档哈希而覆盖 SKIP。
+    SKIP_SNAPSHOT="$(
+      python3 - <<'PY'
+import json, subprocess
+script = r'''
+set -e
+source ./PKGBUILD >/dev/null 2>&1
+for arr in b2sums sha256sums sha512sums sha1sums md5sums; do
+  if declare -p "$arr" 2>/dev/null | grep -q 'declare -a'; then
+    eval 'vals=("${'"$arr"'[@]}")'
+    for i in "${!vals[@]}"; do
+      if [[ "${vals[$i]}" == "SKIP" ]]; then
+        printf '%s:%d\n' "$arr" "$i"
+      fi
+    done
+  fi
+done
+'''
+res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+print(json.dumps([x for x in res.stdout.splitlines() if x]))
+PY
+    )"
+
     # 以 builder 身份执行 updpkgsums 自动更新源码校验和
     chown -R builder:builder "$stage_dir"
     echo "执行 updpkgsums..."
     su - builder -c "cd '$stage_dir' && updpkgsums"
+
+    # 还原原先显式标记为 SKIP 的校验和位置
+    SKIP_SNAPSHOT="$SKIP_SNAPSHOT" python3 - <<'PY'
+import json, os, re
+from pathlib import Path
+
+skips = json.loads(os.environ.get("SKIP_SNAPSHOT", "[]"))
+if not skips:
+    raise SystemExit(0)
+
+by_arr: dict[str, set[int]] = {}
+for item in skips:
+    arr, idx = item.split(":", 1)
+    by_arr.setdefault(arr, set()).add(int(idx))
+
+pb = Path("PKGBUILD")
+text = pb.read_text(encoding="utf-8")
+
+for arr, indices in by_arr.items():
+    m = re.search(rf"^({re.escape(arr)}=\()([^)]*)(\))", text, flags=re.M)
+    if not m:
+        continue
+    body = m.group(2)
+    counter = {"i": 0}
+    def repl(tok):
+        i = counter["i"]
+        counter["i"] += 1
+        if i in indices:
+            q = tok.group(1) or "'"
+            return f"{q}SKIP{q}"
+        return tok.group(0)
+    new_body = re.sub(r"(['\"]?)([0-9a-fA-F]{32,128}|SKIP)\1", repl, body)
+    text = text[:m.start(2)] + new_body + text[m.end(2):]
+
+pb.write_text(text, encoding="utf-8")
+PY
 
     # 基本语法检查
     bash -n "$stage_dir/PKGBUILD"
