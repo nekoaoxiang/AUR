@@ -9,7 +9,9 @@ PKGS_DIR="${PKGS_DIR:-$ROOT_DIR/pkgs}"
 cd "$ROOT_DIR"
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+STAGE_ROOT="$(mktemp -d /tmp/auto-update-stage.XXXXXX)"
+chmod 755 "$STAGE_ROOT"
+trap 'rm -rf "$WORK_DIR" "$STAGE_ROOT"' EXIT
 
 # 1. 加速 pacman 并安装依赖、准备非 root 构建用户（updpkgsums 禁止 root 运行）
 sed -i 's/^#ParallelDownloads/ParallelDownloads/' /etc/pacman.conf || true
@@ -173,17 +175,21 @@ for entry in "${UPDATES[@]}"; do
   echo "=== 发现更新: ${pkg} (${old_ver} -> ${new_ver}) ==="
 
   pkg_dir="$PKGS_DIR/$pkg"
-  stage_dir="$WORK_DIR/stage/$pkg"
+  stage_dir="$STAGE_ROOT/$pkg"
   rm -rf "$stage_dir"
   mkdir -p "$stage_dir"
   cp -a "$pkg_dir/." "$stage_dir/"
 
-  if (
-    set -euo pipefail
-    cd "$stage_dir"
+  # 注意：不可把 subshell 直接放在 `if ( set -e ... ); then` 条件里，
+  # 因为 Bash 规范会在 if 条件上下文中完全屏蔽内部 set -e！
+  # 改用独立的 bash -euo pipefail 子进程，确保任一步失败立即中止。
+  set +e
+  STAGE_DIR="$stage_dir" PKG_NAME="$pkg" OLD_VER="$old_ver" NEW_VER="$new_ver" \
+    bash -euo pipefail <<'SUBEOF'
+    cd "$STAGE_DIR"
 
     # 更新 pkgver 并重置 pkgrel=1
-    python3 - "$new_ver" <<'PY'
+    python3 - "$NEW_VER" <<'PY'
 import re, sys
 from pathlib import Path
 
@@ -201,8 +207,8 @@ PY
 
     # 若存在自定义更新钩子则执行（例如反查官方 build id 或同步 lockfile）
     if [[ -f ".update-hook.sh" ]]; then
-      echo "执行 ${pkg}/.update-hook.sh..."
-      OLD_VER="$old_ver" NEW_VER="$new_ver" bash ".update-hook.sh"
+      echo "执行 ${PKG_NAME}/.update-hook.sh..."
+      bash ".update-hook.sh"
     fi
 
     # 记录更新前显式标记为 SKIP 的校验和位置（例如带固定 commit 的 Git LFS 仓库），
@@ -230,9 +236,9 @@ PY
     )"
 
     # 以 builder 身份执行 updpkgsums 自动更新源码校验和
-    chown -R builder:builder "$stage_dir"
+    chown -R builder:builder "$STAGE_DIR"
     echo "执行 updpkgsums..."
-    su - builder -c "cd '$stage_dir' && updpkgsums"
+    su - builder -c "cd '$STAGE_DIR' && updpkgsums"
 
     # 还原原先显式标记为 SKIP 的校验和位置
     SKIP_SNAPSHOT="$SKIP_SNAPSHOT" python3 - <<'PY'
@@ -271,15 +277,20 @@ pb.write_text(text, encoding="utf-8")
 PY
 
     # 基本语法检查
-    bash -n "$stage_dir/PKGBUILD"
-  ); then
+    bash -n "$STAGE_DIR/PKGBUILD"
+SUBEOF
+  update_rc=$?
+  set -e
+
+  if [[ "$update_rc" -eq 0 ]]; then
+    diff -u "$pkg_dir/PKGBUILD" "$stage_dir/PKGBUILD" || true
     cp "$stage_dir/PKGBUILD" "$pkg_dir/PKGBUILD"
     UPDATED_PKGS+=("$pkg")
     COMMIT_LINES+=("${pkg}: ${old_ver} -> ${new_ver}")
     SUMMARY_ROWS+=("| \`${pkg}\` | ✅ 已更新 | \`${old_ver}\` -> \`${new_ver}\` |")
     echo "更新成功: ${pkg} (${old_ver} -> ${new_ver})"
   else
-    echo "::warning::自动更新 ${pkg} (${old_ver} -> ${new_ver}) 失败，已跳过此包以不影响其他包"
+    echo "::warning::自动更新 ${pkg} (${old_ver} -> ${new_ver}) 失败（exit=${update_rc}），已跳过此包以不影响其他包"
     FAILED_PKGS+=("${pkg}")
     SUMMARY_ROWS+=("| \`${pkg}\` | ❌ 更新失败 | \`${old_ver}\` -> \`${new_ver}\`（已跳过） |")
   fi
