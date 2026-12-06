@@ -3,7 +3,7 @@
 # Chinese Localization: https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization
 
 pkgname=antigravity-cn
-pkgver=2.38.0
+pkgver=2.38.0.1
 _upstream_ver=2.38.0
 _build=4725664708952064
 pkgrel=1
