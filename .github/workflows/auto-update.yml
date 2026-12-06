@@ -25,6 +25,13 @@ jobs:
       failed_packages: ${{ steps.nvcheck.outputs.failed_packages }}
       commit_sha: ${{ steps.commit.outputs.commit_sha }}
     steps:
+      # archlinux:base-devel 默认不含 git；若先 checkout，actions/checkout 会退化为下载 tarball（不含 .git/），
+      # 导致后续 git commit / git push 报 "fatal: not in a git directory"。必须先装好 git 再检出。
+      - name: Install git before checkout
+        run: |
+          sed -i 's/^#ParallelDownloads/ParallelDownloads/' /etc/pacman.conf || true
+          pacman -Syu --noconfirm --needed git
+
       - name: Checkout infra (main)
         uses: actions/checkout@v4
         with:
@@ -36,6 +43,7 @@ jobs:
           ref: packages
           path: pkgs
           fetch-depth: 0
+          persist-credentials: true
 
       - name: Run nvchecker & update PKGBUILDs
         id: nvcheck
