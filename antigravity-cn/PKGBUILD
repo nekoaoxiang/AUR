@@ -3,9 +3,9 @@
 # Chinese Localization: https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization
 
 pkgname=antigravity-cn
-pkgver=2.38.0.1
-_upstream_ver=2.38.0
-_build=4725664708952064
+pkgver=2.39.0
+_upstream_ver=2.39.0
+_build=6460267027103744
 pkgrel=1
 pkgdesc='Google Antigravity 2.0 multi-agent orchestration platform (with Chinese localization)'
 arch=('x86_64')
@@ -46,12 +46,10 @@ source=(
   "Antigravity-${_upstream_ver}-x86_64.tar.gz::https://storage.googleapis.com/antigravity-public/antigravity-hub/${_upstream_ver}-${_build}/linux-x64/Antigravity.tar.gz"
   "antigravity-l10n-${pkgver}-app.asar::https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization/releases/download/v${pkgver}/app.asar"
 )
-b2sums=(
-  'ee293892bf77356bd61729e0f91f750869967908d04b1c4b6af6ca252727dbeb00d08e43875a93d0bef07db15f06c4c7987afa225dabd905be1ab7bbfb4001ac'
-  '772849ebf4574dccc7d2fc30751baed10b4a5d4091c524f3d69938192387693501c0c54ea5b43fa2ed382f70ecdff369a4c65ce3d0f778c68712fa0c2b5e84b8'
-  'b51410e43e4c6febad25039db76d65e26202097b18823a7eeda6f78b2d72ce7c8a42a2323b630e38146d116e66b8a89180bf2919d7ce6251724f68c28819b556'
-  'a5d5d6c5d51d4fb5af48c63e5807343b8d8ee82bb92db13125330d4dbb8479ac16cda61df2f3a9d505cf27e6ab2e0455bd6b5c86aa4692d0fc747f8c4da2bdbe'
-)
+b2sums=('ee293892bf77356bd61729e0f91f750869967908d04b1c4b6af6ca252727dbeb00d08e43875a93d0bef07db15f06c4c7987afa225dabd905be1ab7bbfb4001ac'
+        '772849ebf4574dccc7d2fc30751baed10b4a5d4091c524f3d69938192387693501c0c54ea5b43fa2ed382f70ecdff369a4c65ce3d0f778c68712fa0c2b5e84b8'
+        'ebaaf8861968ad69959eeecd179bd6068dcedcf6499dceffe443a90bfd44c67f035e7d9c7f0dd0df2d7adba7dc0f4b43bd98341d16ca2f56945934d4ecb3aa67'
+        '3e65adec1da89e65fac258f78a3236ee905c8d50cbbc559054010e7473439225504ee296c7e7a80fa5e9514be371e7394d108b94bdbc91508f72ae52d641cc58')
 
 package() {
   install -d "$pkgdir/opt"
