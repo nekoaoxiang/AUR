@@ -18,7 +18,7 @@ jobs:
     name: Check & Bump PKGBUILDs
     runs-on: ubuntu-latest
     container:
-      image: archlinux:base-devel
+      image: quay.io/archlinux/archlinux:base-devel
     outputs:
       pushed: ${{ steps.commit.outputs.pushed }}
       updated_packages: ${{ steps.nvcheck.outputs.updated_packages }}

@@ -88,7 +88,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
-      image: archlinux:base-devel
+      image: quay.io/archlinux/archlinux:base-devel
     strategy:
       fail-fast: false
       matrix:

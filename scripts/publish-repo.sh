@@ -100,7 +100,7 @@ if [[ "${#NEW_BASENAMES[@]}" -gt 0 ]]; then
   docker run --rm \
     -v "$WORK_DIR:/repo" \
     -w /repo \
-    archlinux:base-devel \
+    quay.io/archlinux/archlinux:base-devel \
     repo-add -R "${REPO_NAME}.db.tar.gz" "${NEW_BASENAMES[@]}"
   DB_CHANGED="true"
 fi
@@ -152,7 +152,7 @@ PY
     docker run --rm \
       -v "$WORK_DIR:/repo" \
       -w /repo \
-      archlinux:base-devel \
+      quay.io/archlinux/archlinux:base-devel \
       repo-remove "${REPO_NAME}.db.tar.gz" "${PRUNED_PKGNAMES[@]}"
     DB_CHANGED="true"
   else
