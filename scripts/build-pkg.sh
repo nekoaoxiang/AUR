@@ -172,15 +172,41 @@ build_single_pkg() {
     rm -rf "/tmp/build/${dep_dir}" "$dep_out"
   done
 
-  # 清理 pacman 下载缓存以腾出磁盘空间给大型 Rust/C++ 构建
-  rm -rf /var/cache/pacman/pkg/*
-
   # 在隔离临时目录构建，避免污染 git 工作区
   local build_dir="/tmp/build/${pkg_dir_name}"
   rm -rf "$build_dir"
   mkdir -p "$build_dir"
   cp -a "$pkg_src_dir/." "$build_dir/"
   chown -R builder:builder "$build_dir"
+
+  # 先预装所有依赖（depends / makedepends），再对版本化 LLVM SDK（如 clang22/llvm22）做兼容处理
+  echo "预装构建依赖: ${pkg_dir_name}"
+  su - builder -c "cd '$build_dir' && makepkg -s -o -e --noprepare --noconfirm --needed"
+
+  # Arch 的 clang22/llvm22 会把 libclang-cpp.so.22.1 / libLLVM*.so 放到 /usr/lib/ 再从 /usr/lib/llvm22/lib/ 软链过去，
+  # 而 lito 的 SDK 校验要求所有库文件 canonicalize 后必须位于 /usr/lib/llvm22 前缀内。
+  # 在一次性构建容器内将跳出前缀的软链接实体化即可兼容，且不影响任何产出包内容。
+  shopt -s nullglob
+  for llvm_lib_dir in /usr/lib/llvm*/lib; do
+    [[ -d "$llvm_lib_dir" ]] || continue
+    for link in "$llvm_lib_dir"/lib*.so*; do
+      if [[ -L "$link" ]]; then
+        raw_target="$(readlink "$link")"
+        if [[ "$raw_target" == ../* ]]; then
+          real_target="$(readlink -f "$link")"
+          if [[ -f "$real_target" ]]; then
+            rm -f "$link"
+            cp -a "$real_target" "$link"
+            echo "已实体化 LLVM SDK 软链接以兼容 lito: $link"
+          fi
+        fi
+      fi
+    done
+  done
+  shopt -u nullglob
+
+  # 清理 pacman 下载缓存以腾出磁盘空间给大型 Rust/C++ 构建
+  rm -rf /var/cache/pacman/pkg/*
 
   echo "开始构建包: ${pkg_dir_name} (并行核心数: ${NPROC})"
   su - builder -c "cd '$build_dir' && CARGO_BUILD_JOBS='${NPROC}' PKGEXT='.pkg.tar.zst' makepkg -s --noconfirm --needed"
