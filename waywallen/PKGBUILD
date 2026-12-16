@@ -45,9 +45,9 @@ makedepends=(
   'cmake'
   'cargo'
   'lito>=0.8.16'
-  'clang>=22'
-  'lld'
-  'llvm'
+  'clang22'
+  'lld22'
+  'llvm22'
   'vulkan-headers'
   'ninja'
   'glslang'
@@ -74,6 +74,11 @@ prepare() {
 }
 
 build() {
+  # Clang 23.1.7 在编译 vui-material3 C++23 模块（-fmodules-reduced-bmi）时会触发前端段错误 ICE，
+  # 改用 Arch 官方 extra 源的 LLVM/Clang 22.1.8（与上游 BUILD.md / environment.yml 一致）。
+  export PATH="/usr/lib/llvm22/bin:${PATH}"
+  export CC="/usr/lib/llvm22/bin/clang"
+  export CXX="/usr/lib/llvm22/bin/clang++"
   export RUSTUP_TOOLCHAIN=stable
   export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
   export ZSTD_SYS_USE_PKG_CONFIG=1
@@ -81,13 +86,17 @@ build() {
   # https://github.com/llvm/llvm-project/issues/121709
   CXXFLAGS="${CXXFLAGS//-Wp,-D_FORTIFY_SOURCE=3/}"
 
-  # --icf=safe 不受 GNU ld 支持，改用 lld
-  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=lld"
+  # --icf=safe 不受 GNU ld 支持，改用 lld22
+  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=/usr/lib/llvm22/bin/ld.lld"
 
   lito -C "${pkgname}-${pkgver}" build --profile plain --use-env-flags
 }
 
 package() {
+  export PATH="/usr/lib/llvm22/bin:${PATH}"
+  export CC="/usr/lib/llvm22/bin/clang"
+  export CXX="/usr/lib/llvm22/bin/clang++"
+
   lito -C "${pkgname}-${pkgver}" install --profile plain --prefix "$pkgdir/usr" --no-build
   install -Dm644 "${pkgname}-${pkgver}/LICENSE" -t "$pkgdir/usr/share/licenses/$pkgname"
 }
