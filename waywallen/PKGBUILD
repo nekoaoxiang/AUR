@@ -68,6 +68,9 @@ sha256sums=('02570bdffa44967e12f3863ee884d41678d9407f463e22557775af34f2429ab0')
 
 prepare() {
   cd "${pkgname}-${pkgver}"
+  export PATH="/usr/lib/llvm22/bin:${PATH}"
+  export CC="/usr/lib/llvm22/bin/clang"
+  export CXX="/usr/lib/llvm22/bin/clang++"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target host-tuple
   lito fetch --all-features
