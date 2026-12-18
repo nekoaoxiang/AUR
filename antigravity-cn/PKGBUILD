@@ -6,7 +6,7 @@ pkgname=antigravity-cn
 pkgver=2.42.0
 _upstream_ver=2.42.0
 _build=6194469217894400
-pkgrel=1
+pkgrel=2
 pkgdesc='Google Antigravity 2.0 multi-agent orchestration platform (with Chinese localization)'
 arch=('x86_64')
 url='https://antigravity.google/product/antigravity-2'
@@ -60,7 +60,14 @@ package() {
     "$pkgdir/opt/Antigravity/resources/app.asar"
 
   install -d "$pkgdir/usr/bin"
-  ln -s /opt/Antigravity/antigravity "$pkgdir/usr/bin/antigravity"
+  if [[ -x "$pkgdir/opt/Antigravity/antigravity-app" ]]; then
+    ln -s /opt/Antigravity/antigravity-app "$pkgdir/usr/bin/antigravity"
+  elif [[ -x "$pkgdir/opt/Antigravity/antigravity" ]]; then
+    ln -s /opt/Antigravity/antigravity "$pkgdir/usr/bin/antigravity"
+  else
+    echo "error: Antigravity executable not found in /opt/Antigravity" >&2
+    return 1
+  fi
 
   install -d "$pkgdir/usr/share/licenses/$pkgname"
   ln -s /opt/Antigravity/LICENSE.electron.txt -t "$pkgdir/usr/share/licenses/$pkgname"
