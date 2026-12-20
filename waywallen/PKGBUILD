@@ -6,7 +6,7 @@
 # 后续版本更新仅需自动更新 pkgver 与 sha256sums，不再受上游 lockfile 依赖增删影响。
 
 pkgname=waywallen
-pkgver=0.7.1
+pkgver=0.7.2
 pkgrel=1
 pkgdesc='Wallpaper Manager for Linux (native build using system libraries)'
 arch=('x86_64')
@@ -64,7 +64,7 @@ optdepends=(
 )
 options=('!lto' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/waywallen/waywallen/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('02570bdffa44967e12f3863ee884d41678d9407f463e22557775af34f2429ab0')
+sha256sums=('cf44cd3c877c6208e0a2c0f33a9c61d69cf7391deaecc06071ea9403044cc47e')
 
 prepare() {
   cd "${pkgname}-${pkgver}"
